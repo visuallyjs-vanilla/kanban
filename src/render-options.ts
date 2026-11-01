@@ -16,7 +16,7 @@ const renderOptions:SurfaceOptions = {
         cssFilter:"*"
     },
     zoom:{
-        enabled:false
+        wheel:false
     },
     events:{
         [EVENT_CANVAS_CLICK]:(p: any) => p.model.clearSelection()
