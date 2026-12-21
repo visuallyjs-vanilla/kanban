@@ -1,9 +1,9 @@
-# Kanban - VisuallyJs React
+# Kanban in vanilla TypeScript
 
-A Kanban board is a visual project management tool designed to help visualize work, limit work-in-progress, and maximize efficiency (or flow). It uses cards to represent work items and columns to represent each stage of the process, typically moving from "To Do" to "Doing" and finally "Done." Kanban boards are popular in agile software development and manufacturing.
+Organise tasks by column or swimlane using one board.
 
-https://visuallyjs.com/demonstrations/kanban
+Run `npm install` and `npm run dev` in this directory. Open the address printed by Vite. Run `npm run typecheck` to check the TypeScript. Run `npm run build` for a production build and `npm run preview` to serve it locally.
 
-## Screenshot
+Move a card, switch the grouping to Priority and use Undo to review the move.
 
-![Kanban screenshot](https://static.visuallyjs.com/img/app-card/kanban-2400.png)
+See the [implementation guide](ABOUT.md) for the data model, source files and extension points.

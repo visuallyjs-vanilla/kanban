@@ -1,20 +1,23 @@
 import {
+    BrowserUI,
     BrowserElement,
     EVENT_GROUP_MEMBER_ADDED,
     EVENT_GROUP_RENDERED,
     EVENT_NODE_REMOVED,
     EVENT_NODE_RENDERED,
+    EVENT_REDO,
+    EVENT_UNDO,
     EventManager,
     Group,
     GroupMemberAddedParams,
     GroupRenderedParams,
     Node,
     NodeRemovedParams,
-    NodeRenderedParams,
-    Surface
+    NodeRenderedParams
 } from "@visuallyjs/browser-ui"
 
 const CLASS_DRAG_ACTIVE = "vjs-drag-active"
+const CLASS_DROP_TARGET = "vjs-kanban-drop-target"
 
 const EVENT_DRAG_OVER = "dragover"
 const EVENT_DRAG_ENTER = "dragenter"
@@ -26,185 +29,231 @@ const EVENT_DRAG_END = "dragend"
 const MOVE = "move"
 
 /**
- * This class handles drag/drop of items between columns, using 'native' drag/drop.
+ * Handles native HTML5 drag/drop of Kanban cards within and across columns,
+ * displaying a live drop-insertion indicator and committing all order/group changes
+ * inside a VisuallyJS model transaction so Undo/Redo works reliably.
  */
 export class DragManager {
 
-    currentNode!:Node
-    currentColumn!:Group
-    dragElement:any
-    eventManager:EventManager
+    currentNode: Node | null = null
+    currentColumn: Group | null = null
+    dragElement: HTMLElement | null = null
+    dropIndicator: HTMLDivElement
+    eventManager: EventManager
 
-    constructor(surface:Surface) {
-
+    constructor(surface: BrowserUI) {
         this.eventManager = new EventManager()
 
-        const dragstartHandler = (ev:any) => {
-            // on drag start, clear the selection
-            surface.model.clearSelection()
-            // stash the drag element and the model object it represents, plus the current column the item is in
-            this.dragElement = ev.target
-            this.currentNode = surface.getModelObjectFromElement(ev.target, true, false)?.obj as Node
-            this.currentColumn = this.currentNode.group
-            // indicate the item will be moved, not copied
-            ev.dataTransfer.dropEffect = MOVE;
-            // add css class so user can see what's being dragged
-            ev.target.classList.add(CLASS_DRAG_ACTIVE)
-        }
+        // Single reusable drop-insertion line moved to the active drop position
+        this.dropIndicator = document.createElement("div")
+        this.dropIndicator.className = "vjs-kanban-drop-indicator"
 
-        surface.bind(EVENT_NODE_RENDERED, (p:NodeRenderedParams<BrowserElement>) => {
-            // initialise the element for native drag
-            p.el.addEventListener(EVENT_DRAG_START, dragstartHandler)
-            p.el.addEventListener(EVENT_DRAG_END, (e:Event) => {
-                (e.target as any).classList.remove(CLASS_DRAG_ACTIVE)
-            })
-        })
-
-        //
-        // handler for over/enter drag events. sets drop effect on the data transfer and
-        // adds a css class to the column
-        //
-        const initGroupOver = (el:BrowserElement) => {
-            return (event:any) => {
-                event.preventDefault();
-                event.dataTransfer.dropEffect = MOVE;
-                el.classList.add(CLASS_DRAG_ACTIVE)
+        const clearIndicator = () => {
+            if (this.dropIndicator.parentElement) {
+                this.dropIndicator.parentElement.removeChild(this.dropIndicator)
             }
         }
 
-        //
-        // initialise a drop on a column
-        const initGroupDrop = (el:BrowserElement, group:Group) => {
-            return (evt:MouseEvent) => {
-                evt.preventDefault();
-                el.classList.remove(CLASS_DRAG_ACTIVE)
+        const clearDropHighlights = () => {
+            clearIndicator()
+            surface.getContainer()
+                .querySelectorAll(`.${CLASS_DROP_TARGET}`)
+                .forEach((el) => el.classList.remove(CLASS_DROP_TARGET))
+        }
 
-                // find the element that is next in the column; we'll insert before it
-                const previous = getDragAfterElement(group, evt.clientY)
-
-                // get current item order and order value from previous, or if previous is null we
-                // just use the current length of the item list in the column
-                const currentOrder = this.currentNode.data.order
-                const newOrder = previous == null ? group.getMembers().length : previous.vertex.data.order
-
-                // update order for members in the current column
-                this.currentColumn.getMembers().forEach(m => {
-                    if (m.data.order >= currentOrder) {
-                        m.data.order--
-                    }
-                })
-
-                // update order for members in the new column
-                group.getMembers().forEach(m => {
-                    if (m.data.order >= newOrder) {
-                        m.data.order++
-                    }
-                })
-
-                // write the new ordering
-                this.currentNode.data.order = newOrder
-
-                // if item is in the same column as originally, just reorder
-                if(group.id === this.currentColumn.id) {
-                    _reorderGroup(group)
-                } else {
-                    // otherwise add to new group; the toolkit will handle removing it from the previous one
-                    surface.model.addToGroup(this.currentNode, group)
+        const dragstartHandler = (ev: DragEvent) => {
+            const target = ev.currentTarget as HTMLElement
+            surface.model.clearSelection()
+            this.dragElement = target
+            const info = surface.getModelObjectFromElement(target as any, true, false)
+            this.currentNode = (info?.obj as Node) || null
+            this.currentColumn = this.currentNode?.group || null
+            if (ev.dataTransfer) {
+                ev.dataTransfer.effectAllowed = MOVE
+                ev.dataTransfer.dropEffect = MOVE
+                if (this.currentNode) {
+                    ev.dataTransfer.setData("text/plain", this.currentNode.id)
                 }
             }
+            target.classList.add(CLASS_DRAG_ACTIVE)
         }
 
+        const dragendHandler = (ev: DragEvent) => {
+            const target = ev.currentTarget as HTMLElement
+            target.classList.remove(CLASS_DRAG_ACTIVE)
+            clearDropHighlights()
+            this.currentNode = null
+            this.currentColumn = null
+            this.dragElement = null
+        }
 
-        //container:any,
-        // find in the DOM the element after the given Y location
-        const getDragAfterElement = (
-            group:Group, y:number
-        ) => {
-            const draggableElements = group.getMembers().map(m => { return {vertex:m, el:surface.getRenderedElement(m)}})
+        surface.bind(EVENT_NODE_RENDERED, (p: NodeRenderedParams<BrowserElement>) => {
+            p.el.addEventListener(EVENT_DRAG_START, dragstartHandler as EventListener)
+            p.el.addEventListener(EVENT_DRAG_END, dragendHandler as EventListener)
+        })
+
+        // Find the card element immediately after the pointer's Y position in a column
+        const getDragAfterElement = (group: Group, y: number) => {
+            const draggableElements = group
+                .getMembers()
+                .filter((m) => m !== this.currentNode)
+                .map((m) => ({ vertex: m, el: surface.getRenderedElement(m) }))
+                .filter((entry) => entry.el != null)
 
             return draggableElements.reduce(
-                (closest:any, child:any) => {
-                    const box =
-                        child.el.getBoundingClientRect();
-                    const offset =
-                        y - box.top - box.height / 2;
-                    if (
-                        offset < 0 &&
-                        offset > closest.offset) {
-                        return {
-                            offset: offset,
-                            element: child,
-                        };}
-                    else {
-                        return closest;
-                    }},
-                {
-                    offset: Number.NEGATIVE_INFINITY,
-                }
-            ).element;
-        };
-
-        //
-        // when a new group is added, initialise it for drag/drop
-        //
-        surface.bind(EVENT_GROUP_RENDERED, (p:GroupRenderedParams<BrowserElement>) => {
-
-            const enterHandler = initGroupOver(p.el);
-            const dropHandler = initGroupDrop(p.el, p.vertex);
-
-            [EVENT_DRAG_ENTER, EVENT_DRAG_OVER].forEach( (evt) => {
-                this.eventManager.on(p.el, evt, "*", enterHandler)
-                this.eventManager.on(p.el, evt, enterHandler)
-            })
-
-            this.eventManager.on(p.el, EVENT_DRAG_LEAVE, () => {
-                p.el.classList.remove(CLASS_DRAG_ACTIVE)
-            })
-
-            this.eventManager.on(p.el, EVENT_DROP, "*", dropHandler)
-            this.eventManager.on(p.el, EVENT_DROP, dropHandler)
-
-        })
-
-        //
-        // reorder DOM elements according to the `order` property of their data objects
-        //
-        const _reorderGroup = (group:Group) => {
-
-            const el = surface.getRenderedElement(group)
-            if (el != null) {
-
-                const contentArea = surface.$getGroupContentAreaElement(el)
-                const cards = group.getMembers()
-                    .slice()
-                    .sort((a, b) => -1 * Math.sign(a.data.order - b.data.order))
-                    .map(m => surface.getRenderedElement(m))
-                    .filter(el => el != null)
-
-                cards.forEach(c => {
-                    contentArea!.insertBefore(c, contentArea!.firstChild)
-                })
-            }
+                (closest: { offset: number; element?: { vertex: Node; el: BrowserElement } }, child) => {
+                    const box = child.el.getBoundingClientRect()
+                    const offset = y - box.top - box.height / 2
+                    if (offset < 0 && offset > closest.offset) {
+                        return { offset, element: child }
+                    }
+                    return closest
+                },
+                { offset: Number.NEGATIVE_INFINITY }
+            ).element
         }
 
-        // reorder a group when a node is added/removed or added to a group
+        const reorderGroup = (group: Group) => {
+            const el = surface.getRenderedElement(group)
+            if (el == null) return
 
-        surface.bind(EVENT_NODE_RENDERED, (p:NodeRenderedParams<BrowserElement>) => {
+            const contentArea = surface.$getGroupContentAreaElement(el)
+            if (!contentArea) return
+
+            const cards = group
+                .getMembers()
+                .slice()
+                .sort((a, b) => (a.data.order ?? 0) - (b.data.order ?? 0))
+                .map((m) => surface.getRenderedElement(m))
+                .filter((cardEl): cardEl is BrowserElement => cardEl != null)
+
+            cards.forEach((c) => {
+                contentArea.appendChild(c)
+            })
+        }
+
+        const reorderAllGroups = () => {
+            surface.model.getGroups().forEach((g) => reorderGroup(g))
+        }
+
+        const initGroupDrag = (el: BrowserElement, group: Group) => {
+            const onDragOver = (event: DragEvent) => {
+                if (!this.currentNode) return
+                event.preventDefault()
+                if (event.dataTransfer) {
+                    event.dataTransfer.dropEffect = MOVE
+                }
+                el.classList.add(CLASS_DROP_TARGET)
+
+                const contentArea = surface.$getGroupContentAreaElement(el)
+                if (!contentArea) return
+
+                const after = getDragAfterElement(group, event.clientY)
+                if (after?.el && after.el.parentElement === contentArea) {
+                    contentArea.insertBefore(this.dropIndicator, after.el)
+                } else {
+                    contentArea.appendChild(this.dropIndicator)
+                }
+            }
+
+            const onDragLeave = (event: DragEvent) => {
+                const related = event.relatedTarget as globalThis.Node | null
+                if (!related || !el.contains(related)) {
+                    el.classList.remove(CLASS_DROP_TARGET)
+                    if (this.dropIndicator.parentElement && el.contains(this.dropIndicator)) {
+                        clearIndicator()
+                    }
+                }
+            }
+
+            const onDrop = (event: DragEvent) => {
+                event.preventDefault()
+                event.stopPropagation()
+                clearDropHighlights()
+
+                const draggedNode = this.currentNode
+                const sourceColumn = this.currentColumn
+                if (!draggedNode || !sourceColumn) return
+
+                const after = getDragAfterElement(group, event.clientY)
+                const sameColumn = group.id === sourceColumn.id
+
+                // Build clean ordered lists for source and target columns
+                const targetMembers = group
+                    .getMembers()
+                    .filter((m) => m.id !== draggedNode.id)
+                    .sort((a, b) => (a.data.order ?? 0) - (b.data.order ?? 0))
+
+                const insertIndex = after
+                    ? targetMembers.findIndex((m) => m.id === after.vertex.id)
+                    : targetMembers.length
+
+                const clampedIndex = insertIndex < 0 ? targetMembers.length : insertIndex
+                targetMembers.splice(clampedIndex, 0, draggedNode)
+
+                const sourceMembers = sameColumn
+                    ? []
+                    : sourceColumn
+                          .getMembers()
+                          .filter((m) => m.id !== draggedNode.id)
+                          .sort((a, b) => (a.data.order ?? 0) - (b.data.order ?? 0))
+
+                // Commit all group & order updates inside one Undo/Redo transaction
+                surface.model.transaction(() => {
+                    if (!sameColumn) {
+                        surface.model.addToGroup(draggedNode, group)
+                    }
+                    targetMembers.forEach((member, idx) => {
+                        if (member.data.order !== idx) {
+                            surface.model.updateNode(member, { order: idx })
+                        }
+                    })
+                    sourceMembers.forEach((member, idx) => {
+                        if (member.data.order !== idx) {
+                            surface.model.updateNode(member, { order: idx })
+                        }
+                    })
+                })
+
+                reorderGroup(group)
+                if (!sameColumn) {
+                    reorderGroup(sourceColumn)
+                }
+            }
+
+            this.eventManager.on(el, EVENT_DRAG_ENTER, onDragOver as any)
+            this.eventManager.on(el, EVENT_DRAG_OVER, onDragOver as any)
+            this.eventManager.on(el, EVENT_DRAG_LEAVE, onDragLeave as any)
+            this.eventManager.on(el, EVENT_DROP, onDrop as any)
+        }
+
+        surface.bind(EVENT_GROUP_RENDERED, (p: GroupRenderedParams<BrowserElement>) => {
+            initGroupDrag(p.el, p.vertex)
+            reorderGroup(p.vertex)
+        })
+
+        surface.bind(EVENT_NODE_RENDERED, (p: NodeRenderedParams<BrowserElement>) => {
             if (p.vertex.group) {
-                _reorderGroup(p.vertex.group)
+                reorderGroup(p.vertex.group)
             }
         })
 
-        surface.bind(EVENT_NODE_REMOVED, (p:NodeRemovedParams) => {
+        surface.bind(EVENT_NODE_REMOVED, (p: NodeRemovedParams) => {
             if (p.parentGroup) {
-                _reorderGroup(p.parentGroup)
+                reorderGroup(p.parentGroup)
             }
         })
 
-        surface.model.bind(EVENT_GROUP_MEMBER_ADDED, (p:GroupMemberAddedParams) => {
-            _reorderGroup(p.group)
+        surface.model.bind(EVENT_GROUP_MEMBER_ADDED, (p: GroupMemberAddedParams) => {
+            reorderGroup(p.group)
+        })
+
+        surface.model.bind(EVENT_UNDO, () => {
+            requestAnimationFrame(reorderAllGroups)
+        })
+
+        surface.model.bind(EVENT_REDO, () => {
+            requestAnimationFrame(reorderAllGroups)
         })
     }
-
-
 }
