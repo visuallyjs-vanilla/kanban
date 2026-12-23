@@ -8,6 +8,8 @@ ready: true
 
 Build an interactive Kanban board with drag-and-drop task cards, configurable columns and swimlanes, work-in-progress limits, task priorities and assignments, search and filtering, undo/redo and Mermaid import/export.
 
+> **For coding agents.** This guide explains how the starter works and where to make changes. If you already have it running, jump to [Architecture](#architecture).
+
 ## Architecture
 
 The standard board and [SwimlaneBoard](src/SwimlaneBoard.ts) read the same tasks and column groups. `swimlaneId` changes the presentation. A move edits the model, while search and priority are local display filters.
